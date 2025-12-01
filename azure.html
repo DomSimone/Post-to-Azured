@@ -1,0 +1,710 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>African Development Models Initiative - Research Platform</title>
+    <!-- Load Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Load Google Fonts: Montserrat (Headers) and Lato (Body) -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Lato:wght@300;400;700&family=Montserrat:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+    
+    <!-- Load Lucide Icons (Script 1) - FIXED: Removed immediate call and relying on global checks -->
+    <script type="module">
+        import { createIcons, Search, Settings, Grid, Plus, X, BarChart, Clock, Database, CheckSquare, Zap, Target, FileText, Upload, Code, LineChart, Cpu, Info, Globe, Activity, TrendingUp, Shield, Phone, Mail } from 'https://cdn.jsdelivr.net/npm/lucide-esm@latest';
+        
+        window.createLucideIcons = () => {
+             createIcons({ icons: { Search, Settings, Grid, Plus, X, BarChart, Clock, Database, CheckSquare, Zap, Target, FileText, Upload, Code, LineChart, Cpu, Info, Globe, Activity, TrendingUp, Shield, Phone, Mail } });
+        };
+        // window.createLucideIcons(); // Removed immediate call to prevent race condition
+    </script>
+    <!-- Load Firebase SDKs (Script 2) -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, setDoc, onSnapshot, getDoc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : null;
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+        let db;
+        let auth;
+        let userId = null;
+        let isAuthReady = false;
+
+        const DASHBOARD_COLLECTION = 'dashboard_config';
+        const DASHBOARD_DOC_ID = 'user_layout';
+        // Changed path for anonymous access only:
+        const PRIVATE_DATA_PATH = `/artifacts/${appId}/users/`; 
+
+        let uploadedFiles = [];
+        const MAX_FILES = 30;
+
+        const WIDGETS_AVAILABLE = {
+            'TotalResearch': { 
+                title: 'Total Research Count', 
+                icon: 'Database', 
+                content: (data) => `<div class="text-5xl font-extrabold text-indigo-700 tracking-tight">${data.total || 42}</div><p class="text-sm text-slate-500 font-medium mt-1">Projects Completed/Active</p>` 
+            },
+            'ActiveResearch': { 
+                title: 'Active Projects', 
+                icon: 'CheckSquare', 
+                content: (data) => `<div class="text-5xl font-extrabold text-indigo-700 tracking-tight">${data.active || 15}</div><p class="text-sm text-slate-500 font-medium mt-1">Currently in Field/Analysis</p>` 
+            },
+            'ResponseSummary': { 
+                title: 'Avg. Response Rate', 
+                icon: 'BarChart', 
+                content: (data) => `<div class="text-5xl font-extrabold text-indigo-700 tracking-tight">${data.rate || '78%'}</div><p class="text-sm text-slate-500 font-medium mt-1">Across all active surveys</p>` 
+            },
+            'RecentActivity': { 
+                title: 'Recent Data Ingestion', 
+                icon: 'Clock', 
+                content: (data) => `<ul class="space-y-2 text-sm text-slate-600"><li><span class="font-bold text-indigo-600">+300</span> responses (Today)</li><li>Model Retraining (Yesterday)</li><li>New Survey Launched (2d ago)</li></ul>` 
+            },
+            'OCRPerformance': { 
+                title: 'OCR Accuracy', 
+                icon: 'Zap', 
+                content: (data) => `<div class="text-5xl font-extrabold text-indigo-700 tracking-tight">${data.ocr || '98.2%'}</div><p class="text-sm text-slate-500 font-medium mt-1">Paper returns digitized</p>` 
+            },
+            'BiasQA': { 
+                title: 'Question Bias Score', 
+                icon: 'Target', 
+                content: (data) => `<div class="text-5xl font-extrabold text-indigo-700 tracking-tight">${data.bias || '0.04'}</div><p class="text-sm text-slate-500 font-medium mt-1">Lower is better</p>` 
+            },
+        };
+
+        let currentLayout = [];
+
+        const initFirebase = () => {
+            if (!firebaseConfig) {
+                document.getElementById('app-status').textContent = "Error: Config missing.";
+                return;
+            }
+            try {
+                const app = initializeApp(firebaseConfig);
+                db = getFirestore(app);
+                auth = getAuth(app);
+                document.getElementById('app-status').textContent = "Authenticating...";
+
+                onAuthStateChanged(auth, async (user) => {
+                    if (user) {
+                        userId = user.uid;
+                        // Display full userId for multi-user collaboration visibility
+                        document.getElementById('user-id-display').textContent = `User ID: ${userId}`; 
+                        isAuthReady = true;
+                        listenForDashboardUpdates();
+                    } else if (initialAuthToken) {
+                        // Sign in with custom token if available
+                        await signInWithCustomToken(auth, initialAuthToken);
+                    } else {
+                        // Default to Anonymous Sign-in (no sign up/login required)
+                        const anonUser = await signInAnonymously(auth);
+                        userId = anonUser.user.uid;
+                        // Display full userId for multi-user collaboration visibility
+                        document.getElementById('user-id-display').textContent = `User ID: ${userId} (Guest)`; 
+                        isAuthReady = true;
+                        listenForDashboardUpdates();
+                    }
+                });
+            } catch (error) {
+                console.error("Firebase initialization failed:", error);
+            }
+        };
+
+        const listenForDashboardUpdates = async () => {
+            if (!isAuthReady || !userId || !db) return;
+            try {
+                // Ensure the path uses the userId as intended for private storage
+                const docRef = doc(db, `${PRIVATE_DATA_PATH}${userId}/${DASHBOARD_COLLECTION}`, DASHBOARD_DOC_ID);
+                const docSnap = await getDoc(docRef);
+                if (!docSnap.exists()) {
+                    currentLayout = ['TotalResearch', 'ActiveResearch', 'ResponseSummary', 'RecentActivity'];
+                    await saveDashboardLayout(currentLayout);
+                }
+
+                onSnapshot(docRef, (doc) => {
+                    const data = doc.data();
+                    if (data && Array.isArray(data.layout)) {
+                        currentLayout = data.layout;
+                    } else {
+                        currentLayout = ['TotalResearch', 'ActiveResearch', 'ResponseSummary', 'RecentActivity'];
+                    }
+                    renderDashboard();
+                    document.getElementById('app-status').textContent = "Online";
+                });
+            } catch (e) {
+                console.error("Error listening to dashboard updates:", e);
+            }
+        };
+
+        const saveDashboardLayout = async (layoutArray) => {
+            if (!isAuthReady || !userId || !db) return;
+            try {
+                const docRef = doc(db, `${PRIVATE_DATA_PATH}${userId}/${DASHBOARD_COLLECTION}`, DASHBOARD_DOC_ID);
+                await setDoc(docRef, { layout: layoutArray }, { merge: false });
+            } catch (error) {
+                showToast(`Failed to save: ${error.message}`, 'error');
+                console.error("Error saving dashboard layout:", error);
+            }
+        };
+
+        window.removeWidget = (widgetId) => {
+            currentLayout = currentLayout.filter(id => id !== widgetId);
+            saveDashboardLayout(currentLayout);
+        };
+        window.addWidget = (widgetId) => {
+            if (!currentLayout.includes(widgetId)) {
+                currentLayout.push(widgetId);
+                saveDashboardLayout(currentLayout);
+            }
+            toggleWidgetSelector(false);
+        };
+
+        const createWidgetHtml = (id, def) => `
+            <div id="${id}" class="widget-card bg-white p-8 rounded-2xl shadow-lg hover:shadow-xl border-t-8 border-indigo-600 cursor-move transition-all duration-300 transform hover:-translate-y-1" draggable="true" data-widget-id="${id}">
+                <div class="flex justify-between items-start mb-6">
+                    <div class="flex items-center space-x-3">
+                        <div class="p-2 bg-indigo-50 rounded-lg text-indigo-700">
+                            <i data-lucide="${def.icon}" class="w-6 h-6"></i>
+                        </div>
+                        <h3 class="text-lg font-bold text-slate-800 font-heading">${def.title}</h3>
+                    </div>
+                    <button onclick="removeWidget('${id}')" title="Remove Widget" class="text-slate-300 hover:text-red-500 transition-colors">
+                        <i data-lucide="X" class="w-5 h-5"></i>
+                    </button>
+                </div>
+                ${def.content({})}
+            </div>
+        `;
+
+        const renderDashboard = () => {
+            const container = document.getElementById('dashboard-grid');
+            if (!container) return;
+            container.innerHTML = currentLayout.map(id => {
+                const def = WIDGETS_AVAILABLE[id];
+                return def ? createWidgetHtml(id, def) : '';
+            }).join('');
+            if (window.createLucideIcons) window.createLucideIcons(); // Check added
+            updateWidgetSelectorModal();
+        };
+
+        const updateWidgetSelectorModal = () => {
+            const modalBody = document.getElementById('widget-selector-body');
+            if (!modalBody) return;
+            const availableWidgets = Object.keys(WIDGETS_AVAILABLE).filter(id => !currentLayout.includes(id));
+            if (availableWidgets.length === 0) {
+                modalBody.innerHTML = '<p class="text-slate-500 p-4 text-center italic">All available widgets are active.</p>';
+                return;
+            }
+            modalBody.innerHTML = availableWidgets.map(id => {
+                const def = WIDGETS_AVAILABLE[id];
+                return `
+                    <div class="flex items-center justify-between p-4 bg-slate-50 hover:bg-indigo-50 rounded-xl transition-colors border border-slate-100 hover:border-indigo-200">
+                        <div class="flex items-center space-x-4">
+                            <div class="p-2 bg-white rounded-lg shadow-sm text-indigo-600">
+                                <i data-lucide="${def.icon}" class="w-5 h-5"></i>
+                            </div>
+                            <span class="font-bold text-slate-700 font-heading">${def.title}</span>
+                        </div>
+                        <button onclick="addWidget('${id}')" class="bg-indigo-600 text-white p-2 rounded-full hover:bg-indigo-700 transition-colors shadow-md hover:shadow-lg">
+                            <i data-lucide="Plus" class="w-4 h-4"></i>
+                        </button>
+                    </div>
+                `;
+            }).join('');
+            if (window.createLucideIcons) window.createLucideIcons(); // Check added
+        };
+
+        window.toggleWidgetSelector = (show) => {
+            const modal = document.getElementById('widget-selector-modal');
+            const showModal = show !== undefined ? show : modal.classList.contains('hidden');
+            if (showModal) {
+                updateWidgetSelectorModal();
+                modal.classList.remove('hidden');
+            } else {
+                modal.classList.add('hidden');
+            }
+        };
+
+        window.switchTab = (tabId) => {
+            document.querySelectorAll('.tab-content').forEach(section => {
+                section.classList.add('hidden');
+            });
+            // Update tab button styles
+            document.querySelectorAll('.tab-button').forEach(button => {
+                // Reset to inactive state
+                button.className = "tab-button text-slate-300 hover:text-white hover:bg-white/10 py-3 px-4 font-medium transition-all duration-200 rounded-lg mx-1 flex items-center";
+            });
+            document.getElementById(tabId).classList.remove('hidden');
+            
+            const activeTabButton = document.querySelector(`.tab-button[data-tab-id="${tabId}"]`);
+            if (activeTabButton) {
+                // Set to active state
+                activeTabButton.className = "tab-button bg-white text-slate-900 shadow-lg py-3 px-4 font-bold transition-all duration-200 rounded-lg mx-1 flex items-center transform scale-105";
+            }
+            if (window.createLucideIcons) window.createLucideIcons(); // Check added
+            window.scrollTo(0, 0);
+        };
+
+        const fileToBase64 = (file) => {
+            return new Promise((resolve, reject) => {
+                const reader = new FileReader();
+                reader.readAsDataURL(file);
+                reader.onload = () => resolve(reader.result.split(',')[1]);
+                reader.onerror = (error) => reject(error);
+            });
+        };
+
+        window.handleFileSelect = async (event) => {
+            const files = event.target.files;
+            if (uploadedFiles.length + files.length > MAX_FILES) {
+                showToast(`Maximum ${MAX_FILES} items allowed.`, 'error');
+                event.target.value = null; 
+                return;
+            }
+            document.getElementById('upload-status').textContent = 'Processing files...';
+            for (const file of files) {
+                if (file.type !== 'application/pdf' && file.type !== 'text/csv') {
+                    showToast(`File type not supported: ${file.name}.`, 'error');
+                    continue;
+                }
+                try {
+                    const base64Data = await fileToBase64(file);
+                    uploadedFiles.push({ name: file.name, mimeType: file.type, base64Data: base64Data });
+                } catch (error) {
+                    showToast(`Failed to process file ${file.name}.`, 'error');
+                }
+            }
+            event.target.value = null; 
+            renderFileList();
+            document.getElementById('upload-status').textContent = uploadedFiles.length > 0 ? `${uploadedFiles.length} files ready.` : 'Ready to upload.';
+        };
+
+        const renderFileList = () => {
+            const listContainer = document.getElementById('uploaded-file-list');
+            listContainer.innerHTML = uploadedFiles.map((file, index) => `
+                <li class="flex justify-between items-center p-3 bg-slate-50 border border-slate-200 rounded-lg">
+                    <span class="text-sm font-medium text-slate-700 truncate font-heading">${file.name}</span>
+                    <button onclick="removeFile(${index})" class="text-slate-400 hover:text-red-500 ml-4 p-1"><i data-lucide="X" class="w-4 h-4"></i></button>
+                </li>
+            `).join('');
+            if (window.createLucideIcons) window.createLucideIcons(); // Check added
+            document.getElementById('file-count').textContent = `Uploaded Items: ${uploadedFiles.length}/${MAX_FILES}`;
+        };
+
+        window.removeFile = (index) => {
+            uploadedFiles.splice(index, 1);
+            renderFileList();
+            document.getElementById('upload-status').textContent = uploadedFiles.length > 0 ? `${uploadedFiles.length} files ready.` : 'Ready to upload.';
+        };
+
+        window.processDocument = async () => {
+            const prompt = document.getElementById('extraction-prompt').value.trim();
+            const outputType = document.querySelector('input[name="output-format"]:checked').value;
+            const outputContainer = document.getElementById('extraction-result');
+
+            if (uploadedFiles.length === 0) { showToast("Please upload a document first.", 'error'); return; }
+            if (!prompt) { showToast("Please provide an extraction prompt.", 'error'); return; }
+
+            outputContainer.innerHTML = '<div class="text-center py-8 text-indigo-600"><i data-lucide="Cpu" class="w-10 h-10 animate-spin inline-block mb-2"></i> <p class="font-medium">Running AI Native Vision & Extraction...</p></div>';
+            if (window.createLucideIcons) window.createLucideIcons(); // Check added
+
+            await new Promise(resolve => setTimeout(resolve, 2000)); 
+
+            const mockCSV = "Invoice_ID,Vendor,Date,Total_Amount\nINV-001,Vendor A,2024-10-25,520.50\nINV-002,Vendor B,2024-10-26,120.00";
+            const mockJSON = JSON.stringify([{ "Invoice ID": "INV-001", "Vendor": "Vendor A", "Date": "2024-10-25", "Total Amount": 520.50 }], null, 2);
+            let resultText = (outputType === 'csv') ? mockCSV : mockJSON;
+            let resultType = (outputType === 'csv') ? 'CSV' : 'JSON';
+
+            outputContainer.innerHTML = `
+                <h4 class="text-xl font-bold mb-4 text-indigo-800 font-heading">Structured Extraction Result (${resultType})</h4>
+                <div class="bg-slate-900 text-indigo-50 p-6 rounded-xl overflow-x-auto text-sm shadow-inner"><pre class="font-mono">${resultText}</pre></div>
+                <div class="mt-6 flex space-x-3">
+                    <button onclick="copyToClipboard(document.querySelector('#extraction-result pre').textContent)" class="bg-indigo-600 text-white px-5 py-2.5 rounded-lg hover:bg-indigo-700 font-medium shadow-md transition-all">Copy ${resultType}</button>
+                </div>
+            `;
+            showToast("Extraction Complete!", 'info');
+        };
+
+        window.runAnalysis = () => {
+            const command = document.getElementById('analysis-command').value.trim().toLowerCase();
+            const outputContainer = document.getElementById('analysis-result');
+            
+            outputContainer.innerHTML = '<div class="text-center py-8 text-indigo-600"><i data-lucide="Cpu" class="w-10 h-10 animate-spin inline-block mb-2"></i> <p class="font-medium">Running Analysis...</p></div>';
+            if (window.createLucideIcons) window.createLucideIcons(); // Check added
+
+            setTimeout(() => {
+                let result = '';
+                if (command.includes('regression') || command.includes('figure')) {
+                    result = `<div class="bg-indigo-50 border border-indigo-100 p-6 rounded-xl text-sm mb-6"><p class="text-slate-700"><strong>Result:</strong> Significant correlation (<span class="font-mono bg-indigo-100 px-1 rounded">R-squared: 0.68</span>) found between Training and Quality.</p></div>
+                    <div class="p-6 bg-white border border-slate-200 rounded-xl shadow-lg"><h4 class="font-bold text-lg mb-4 text-slate-800 font-heading">Figure 1: Regression Analysis</h4><img src="https://placehold.co/600x300/3730a3/ffffff?text=Regression+Plot" class="w-full rounded-lg shadow-sm"></div>`;
+                } else {
+                    result = `<p class="text-slate-500 italic text-center">Command not recognized. Try "run regression".</p>`;
+                }
+                outputContainer.innerHTML = result;
+                showToast("Analysis Complete!", 'info');
+            }, 1500);
+        };
+
+        window.handleContactSubmit = (e) => {
+            e.preventDefault();
+            const name = document.getElementById('contact-name').value;
+            showToast(`Thank you, ${name}. Your inquiry has been sent!`, 'info');
+            document.getElementById('contact-form').reset();
+        };
+
+        window.copyToClipboard = (text) => {
+            // Using document.execCommand('copy') as navigator.clipboard.writeText() may not work in iframes
+            const textarea = document.createElement('textarea');
+            textarea.value = text;
+            document.body.appendChild(textarea);
+            textarea.select();
+            try {
+                document.execCommand('copy');
+                showToast('Copied to clipboard!', 'info');
+            } catch (err) {
+                console.error('Could not copy text: ', err);
+                showToast('Failed to copy text.', 'error');
+            }
+            document.body.removeChild(textarea);
+        };
+
+        window.showToast = (message, type = 'info') => {
+            const toast = document.getElementById('toast-notification');
+            const color = type === 'error' ? 'bg-red-600' : 'bg-indigo-700';
+            toast.textContent = message;
+            toast.className = `fixed bottom-6 right-6 px-6 py-4 rounded-xl shadow-2xl text-white font-medium transition-all duration-300 transform translate-y-0 ${color}`;
+            toast.classList.remove('opacity-0', 'pointer-events-none', 'translate-y-4');
+            
+            setTimeout(() => {
+                toast.classList.add('opacity-0', 'pointer-events-none', 'translate-y-4');
+            }, 4000);
+        };
+
+        window.onload = function() {
+            initFirebase();
+            // Call createLucideIcons once here to render initial dashboard icons if available
+            if (window.createLucideIcons) window.createLucideIcons(); 
+            switchTab('dashboard-section'); 
+        };
+    </script>
+
+    <style>
+        /* Font Setup */
+        body { font-family: 'Lato', sans-serif; background-color: #f1f5f9; color: #334155; }
+        .font-heading { font-family: 'Montserrat', sans-serif; }
+        h1, h2, h3, h4, h5, h6 { font-family: 'Montserrat', sans-serif; }
+        
+        /* Theme Colors: Deep Corporate Slate/Indigo */
+        .header-bg { 
+            background: linear-gradient(135deg, #1e293b 0%, #334155 100%); /* Deep Slate/Charcoal Gradient */
+        }
+        .nav-bg { 
+            background-color: #1e293b; /* Slate 900 */
+        }
+        
+        /* Dashboard Grid */
+        #dashboard-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 2rem; }
+        
+        /* Modal & UI */
+        .modal-backdrop { background-color: rgba(15, 23, 42, 0.6); backdrop-filter: blur(4px); }
+        i[data-lucide] { display: inline-block; vertical-align: middle; }
+        
+        /* Table Styles */
+        .terms-table td, .terms-table th { padding: 1rem; border: 1px solid #e2e8f0; }
+        .terms-table th { background-color: #f8fafc; color: #1e293b; font-weight: 700; font-family: 'Montserrat', sans-serif; }
+        
+        /* Custom Scrollbar */
+        ::-webkit-scrollbar { width: 8px; }
+        ::-webkit-scrollbar-track { background: #f1f5f9; }
+        ::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 4px; }
+        ::-webkit-scrollbar-thumb:hover { background: #94a3b8; }
+    </style>
+</head>
+<body class="min-h-screen flex flex-col">
+
+    <!-- Toast Notification -->
+    <div id="toast-notification" class="fixed bottom-6 right-6 px-6 py-4 rounded-xl shadow-2xl text-white font-medium opacity-0 pointer-events-none translate-y-4 transition-all duration-300 z-50"></div>
+
+    <!-- Header -->
+    <header class="header-bg text-white shadow-xl sticky top-0 z-20 backdrop-blur-sm bg-opacity-95">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-5 flex justify-between items-center">
+            <h1 class="text-2xl font-extrabold tracking-tight flex items-center space-x-3">
+                <div class="bg-white p-1.5 rounded-full shadow-lg">
+                    <!-- LOGO -->
+                    <img src="https://raw.githubusercontent.com/DomSimone/ADMI232/refs/heads/main/static/logo.png" alt="ADMI Logo" class="w-8 h-8 object-contain" onerror="this.onerror=null;this.src='https://placehold.co/32x32/1e293b/ffffff?text=ADMI+Logo'">
+                </div>
+                <div class="flex flex-col">
+                    <span class="hidden sm:inline leading-none font-heading">African Development</span>
+                    <span class="hidden sm:inline text-sm font-medium text-slate-300 tracking-wide">Models Initiative</span>
+                    <span class="sm:hidden font-heading">ADMI</span>
+                </div>
+            </h1>
+            <div class="flex items-center space-x-4 text-sm font-medium">
+                <span id="app-status" class="px-2 py-1 rounded-full bg-slate-900 bg-opacity-50 text-slate-300 text-xs uppercase tracking-wider">Loading...</span>
+                <span id="user-id-display" class="hidden sm:inline-block opacity-80"></span>
+            </div>
+        </div>
+        
+        <!-- Navigation -->
+        <div class="nav-bg shadow-inner border-t border-slate-700">
+            <div class="max-w-7xl mx-auto px-2 sm:px-6 lg:px-8">
+                <div class="flex space-x-1 py-2 overflow-x-auto">
+                    <button class="tab-button" data-tab-id="dashboard-section" onclick="switchTab('dashboard-section')"><i data-lucide="Grid" class="w-4 h-4 mr-2"></i> Dashboard</button>
+                    <button class="tab-button" data-tab-id="document-agent-section" onclick="switchTab('document-agent-section')"><i data-lucide="FileText" class="w-4 h-4 mr-2"></i> Agent</button>
+                    <button class="tab-button" data-tab-id="data-terminal-section" onclick="switchTab('data-terminal-section')"><i data-lucide="LineChart" class="w-4 h-4 mr-2"></i> Terminal</button>
+                    <button class="tab-button" data-tab-id="about-us-section" onclick="switchTab('about-us-section')"><i data-lucide="Info" class="w-4 h-4 mr-2"></i> About</button>
+                    <button class="tab-button" data-tab-id="terms-section" onclick="switchTab('terms-section')"><i data-lucide="Shield" class="w-4 h-4 mr-2"></i> Terms</button>
+                    <button class="tab-button" data-tab-id="contact-section" onclick="switchTab('contact-section')"><i data-lucide="Phone" class="w-4 h-4 mr-2"></i> Contact</button>
+                </div>
+            </div>
+        </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-grow max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-10 w-full">
+        
+        <!-- DASHBOARD SECTION -->
+        <div id="dashboard-section" class="tab-content animate-fade-in">
+            <section class="mb-12">
+                <div class="flex justify-between items-end mb-8 border-b border-slate-200 pb-4">
+                    <div>
+                        <h2 class="text-3xl font-bold text-slate-800 font-heading">Research Management</h2>
+                        <p class="text-slate-500 mt-1">Real-time overview of field metrics and processing.</p>
+                    </div>
+                    <button onclick="toggleWidgetSelector(true)" class="flex items-center space-x-2 bg-indigo-600 text-white font-bold px-5 py-2.5 rounded-xl shadow-lg hover:bg-indigo-700 hover:shadow-xl transition-all transform hover:-translate-y-0.5"><i data-lucide="Plus" class="w-5 h-5"></i><span>Add Widgets</span></button>
+                </div>
+                <div id="dashboard-grid" class="min-h-[400px]">
+                    <div class="col-span-full flex flex-col items-center justify-center py-20 text-slate-400 bg-white rounded-2xl border-2 border-dashed border-slate-200">
+                        <i data-lucide="Activity" class="w-12 h-12 mb-3 text-slate-300"></i>
+                        <p>Loading your personal dashboard...</p>
+                    </div>
+                </div>
+            </section>
+        </div>
+
+        <!-- AGENT SECTION -->
+        <div id="document-agent-section" class="tab-content hidden animate-fade-in">
+            <div class="mb-8 border-b border-slate-200 pb-4">
+                <h2 class="text-3xl font-bold text-slate-800 font-heading">AI Document Processing</h2>
+                <p class="text-slate-500 mt-1">Native Vision OCR & Structured Data Extraction.</p>
+            </div>
+            
+            <div class="grid lg:grid-cols-3 gap-8">
+                <div class="lg:col-span-1 space-y-6">
+                    <div class="bg-white p-6 rounded-2xl shadow-lg border border-slate-100">
+                        <h3 class="text-lg font-bold text-indigo-800 mb-5 flex items-center font-heading"><div class="p-2 bg-indigo-50 rounded-lg mr-3"><i data-lucide="Upload" class="w-5 h-5"></i></div> Ingestion</h3>
+                        <label class="block mb-4 group cursor-pointer">
+                            <input type="file" onchange="handleFileSelect(event)" accept=".pdf,.csv" multiple class="block w-full text-sm text-slate-500 file:mr-4 file:py-2.5 file:px-6 file:rounded-full file:border-0 file:text-sm file:font-bold file:bg-indigo-50 file:text-indigo-700 hover:file:bg-indigo-100 transition-all"/>
+                        </label>
+                        <p id="file-count" class="text-xs font-bold uppercase tracking-wider text-slate-400 mb-3">Queue: 0/30</p>
+                        <ul id="uploaded-file-list" class="space-y-2 max-h-48 overflow-y-auto pr-2"></ul>
+                    </div>
+                    <div class="bg-white p-6 rounded-2xl shadow-lg border border-slate-100">
+                        <h3 class="text-lg font-bold text-indigo-800 mb-5 flex items-center font-heading"><div class="p-2 bg-indigo-50 rounded-lg mr-3"><i data-lucide="Code" class="w-5 h-5"></i></div> Output Format</h3>
+                        <div class="flex space-x-6">
+                            <label class="inline-flex items-center cursor-pointer group">
+                                <input type="radio" class="form-radio text-indigo-600 focus:ring-indigo-500 w-5 h-5" name="output-format" value="csv" checked>
+                                <span class="ml-3 text-slate-700 font-medium group-hover:text-indigo-600 transition-colors">CSV Table</span>
+                            </label>
+                            <label class="inline-flex items-center cursor-pointer group">
+                                <input type="radio" class="form-radio text-indigo-600 focus:ring-indigo-500 w-5 h-5" name="output-format" value="json">
+                                <span class="ml-3 text-slate-700 font-medium group-hover:text-indigo-600 transition-colors">JSON Data</span>
+                            </label>
+                        </div>
+                    </div>
+                </div>
+                <div class="lg:col-span-2 flex flex-col space-y-6">
+                    <div class="bg-white p-8 rounded-2xl shadow-lg border border-slate-100 flex-grow">
+                        <h3 class="text-lg font-bold text-indigo-800 mb-5 flex items-center font-heading"><div class="p-2 bg-indigo-50 rounded-lg mr-3"><i data-lucide="Target" class="w-5 h-5"></i></div> Prompt Configuration</h3>
+                        <p class="text-sm text-slate-500 mb-3">Describe the data structure you want to extract from the documents.</p>
+                        <textarea id="extraction-prompt" rows="6" placeholder="E.g., Extract 'Invoice Number', 'Date', and 'Total'..." class="w-full p-4 border border-slate-200 rounded-xl focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 bg-slate-50 transition-all outline-none resize-none mb-6"></textarea>
+                        <div class="flex items-center justify-between">
+                             <p id="upload-status" class="text-sm font-medium text-slate-400">Waiting for input...</p>
+                             <button onclick="processDocument()" class="bg-indigo-600 text-white font-bold py-3 px-8 rounded-xl shadow-lg hover:bg-indigo-700 hover:shadow-xl transition-all transform hover:-translate-y-0.5 flex items-center"><i data-lucide="Zap" class="w-5 h-5 mr-2"></i> Run Extraction</button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+            <div class="mt-8 bg-white p-8 rounded-2xl shadow-xl border border-slate-100">
+                <div id="extraction-result" class="min-h-[100px] flex items-center justify-center text-slate-400">
+                    <p>Processed data will appear here.</p>
+                </div>
+            </div>
+        </div>
+
+        <!-- TERMINAL SECTION -->
+        <div id="data-terminal-section" class="tab-content hidden animate-fade-in">
+             <div class="mb-8 border-b border-slate-200 pb-4">
+                <h2 class="text-3xl font-bold text-slate-800 font-heading">Data Terminal</h2>
+                <p class="text-slate-500 mt-1">Statistical analysis and plotting environment.</p>
+            </div>
+            
+            <div class="bg-slate-900 p-8 rounded-2xl shadow-2xl text-slate-100 font-mono">
+                <label class="block text-xs font-bold uppercase tracking-widest text-indigo-400 mb-3">Command Line</label>
+                <div class="flex space-x-4">
+                    <span class="text-indigo-500 py-3 select-none">root@admi:~$</span>
+                    <input type="text" id="analysis-command" placeholder="run regression on dataset_a..." class="w-full bg-transparent border-none focus:ring-0 text-white placeholder-slate-600 caret-indigo-400"/>
+                    <button onclick="runAnalysis()" class="text-indigo-400 hover:text-white font-bold uppercase text-sm tracking-wider">Execute</button>
+                </div>
+            </div>
+            <div class="mt-8 bg-white p-8 rounded-2xl shadow-lg border border-slate-100">
+                <div id="analysis-result" class="min-h-[150px] flex items-center justify-center text-slate-400">
+                    <p>Analysis output area.</p>
+                </div>
+            </div>
+        </div>
+
+        <!-- ABOUT SECTION -->
+        <div id="about-us-section" class="tab-content hidden animate-fade-in">
+             <div class="mb-10 text-center max-w-3xl mx-auto">
+                <h2 class="text-4xl font-extrabold text-slate-800 font-heading mb-4">Our Mission</h2>
+                <p class="text-xl text-slate-600 leading-relaxed">The African Development Models Initiative, a project of the <span class="text-indigo-700 font-bold">Patson Malisa Foundation</span>, leads citizen-oriented projects for sustainable development across Africa.</p>
+            </div>
+
+            <div class="grid md:grid-cols-3 gap-8 mb-16">
+                <div class="bg-white p-8 rounded-2xl shadow-lg border-t-8 border-red-500 hover:shadow-xl transition-shadow">
+                    <div class="w-12 h-12 bg-red-50 rounded-full flex items-center justify-center mb-4 text-red-600"><i data-lucide="Globe"></i></div>
+                    <h3 class="text-xl font-bold text-slate-800 mb-3 font-heading">No Mainstream Platform</h3>
+                    <p class="text-slate-600 leading-relaxed">Unified platforms for agency cooperation are critically absent in the region.</p>
+                </div>
+                <div class="bg-white p-8 rounded-2xl shadow-lg border-t-8 border-red-500 hover:shadow-xl transition-shadow">
+                    <div class="w-12 h-12 bg-red-50 rounded-full flex items-center justify-center mb-4 text-red-600"><i data-lucide="Activity"></i></div>
+                    <h3 class="text-xl font-bold text-slate-800 mb-3 font-heading">Lack of Quality Control</h3>
+                    <p class="text-slate-600 leading-relaxed">Missing pre-process rules and validation protocols lead to unreliable statistics.</p>
+                </div>
+                <div class="bg-white p-8 rounded-2xl shadow-lg border-t-8 border-red-500 hover:shadow-xl transition-shadow">
+                     <div class="w-12 h-12 bg-red-50 rounded-full flex items-center justify-center mb-4 text-red-600"><i data-lucide="Zap"></i></div>
+                    <h3 class="text-xl font-bold text-slate-800 mb-3 font-heading">Rural Isolation</h3>
+                    <p class="text-slate-600 leading-relaxed">Geographic barriers severely hinder the entry and accuracy of critical data.</p>
+                </div>
+            </div>
+            
+            <div class="bg-white rounded-3xl shadow-xl overflow-hidden mb-12">
+                <div class="bg-indigo-800 p-8 text-white">
+                    <h3 class="text-2xl font-bold font-heading">Our Solutions</h3>
+                    <p class="text-indigo-200">A comprehensive pipeline for data integrity.</p>
+                </div>
+                <div class="p-8 grid md:grid-cols-2 lg:grid-cols-3 gap-8">
+                    <div>
+                        <strong class="block text-lg font-bold text-indigo-800 mb-2">1. Collection</strong>
+                        <ul class="list-disc ml-5 space-y-2 text-slate-600">
+                            <li>Universal, validated Survey Forms.</li>
+                            <li>AI/ML models for initial ingestion & OCR.</li>
+                            <li>Secure Web, GSM, and Paper channels.</li>
+                        </ul>
+                    </div>
+                    <div>
+                        <strong class="block text-lg font-bold text-indigo-800 mb-2">2. Processing</strong>
+                        <ul class="list-disc ml-5 space-y-2 text-slate-600">
+                            <li>Multi-stage Quality Control (QC).</li>
+                            <li>Strict SLA enforcement (Time Bound).</li>
+                            <li>Standardized APIs (SDMX).</li>
+                        </ul>
+                    </div>
+                    <div>
+                        <strong class="block text-lg font-bold text-indigo-800 mb-2">3. Analysis</strong>
+                        <ul class="list-disc ml-5 space-y-2 text-slate-600">
+                            <li>Unified IDE for Analysts.</li>
+                            <li>Library of Regression/Forecasting models.</li>
+                            <li>Mandatory peer-review protocols.</li>
+                        </ul>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- TERMS SECTION -->
+        <div id="terms-section" class="tab-content hidden animate-fade-in">
+            <div class="max-w-4xl mx-auto bg-white p-10 rounded-2xl shadow-xl border border-slate-100">
+                <h2 class="text-3xl font-bold text-slate-800 mb-8 border-b border-slate-200 pb-4 font-heading">Terms of Use</h2>
+                <div class="prose prose-indigo max-w-none text-slate-600">
+                    <p class="font-medium text-slate-800">Effective Date: November 12, 2025</p>
+                    <p>Access to the "African Development Models Initiative" platform is governed by these terms.</p>
+                    
+                    <h3 class="text-indigo-800 font-bold mt-8 mb-4">1. Definitions</h3>
+                    <table class="terms-table w-full text-sm mb-8">
+                        <thead><tr><th>Term</th><th>Definition</th></tr></thead>
+                        <tbody>
+                            <tr><td>Service</td><td>Platform & tools provided by ADMI.</td></tr>
+                            <tr><td>Content</td><td>Data, models, text available on Service.</td></tr>
+                        </tbody>
+                    </table>
+
+                    <h3 class="text-indigo-800 font-bold mt-6 mb-2">2. Licensing (CC BY-NC 4.0)</h3>
+                    <p>Unless stated otherwise, primary data is licensed under Creative Commons Attribution-NonCommercial 4.0.</p>
+                    
+                    <h3 class="text-indigo-800 font-bold mt-6 mb-2">3. Data Privacy</h3>
+                    <p>We comply with GDPR and international data protection laws. You retain rights to Access, Rectification, and Erasure.</p>
+
+                    <h3 class="text-indigo-800 font-bold mt-6 mb-2">4. Governing Law</h3>
+                    <p>Governed by the laws of the Republic of South Africa. Arbitration via ICC rules.</p>
+                </div>
+            </div>
+        </div>
+
+        <!-- CONTACT SECTION -->
+        <div id="contact-section" class="tab-content hidden animate-fade-in">
+             <div class="grid md:grid-cols-2 gap-10 max-w-5xl mx-auto">
+                <div class="bg-white p-10 rounded-3xl shadow-xl border-t-8 border-indigo-600">
+                    <h2 class="text-3xl font-bold text-slate-800 mb-6 font-heading">Contact Us</h2>
+                    <form id="contact-form" onsubmit="handleContactSubmit(event)" class="space-y-5">
+                        <div>
+                            <label class="block text-sm font-bold text-slate-700 mb-1">Full Name</label>
+                            <input type="text" id="contact-name" required class="w-full p-3 rounded-xl border border-slate-300 focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 bg-slate-50"/>
+                        </div>
+                        <div>
+                            <label class="block text-sm font-bold text-slate-700 mb-1">Email</label>
+                            <input type="email" id="contact-email" required class="w-full p-3 rounded-xl border border-slate-300 focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 bg-slate-50"/>
+                        </div>
+                        <div>
+                            <label class="block text-sm font-bold text-slate-700 mb-1">Message</label>
+                            <textarea id="contact-message" required rows="4" class="w-full p-3 rounded-xl border border-slate-300 focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 bg-slate-50"></textarea>
+                        </div>
+                        <button type="submit" class="w-full bg-indigo-700 text-white font-bold py-4 rounded-xl hover:bg-indigo-800 shadow-lg transition-all transform hover:-translate-y-1">Send Inquiry</button>
+                    </form>
+                </div>
+                <div class="space-y-6 flex flex-col justify-center">
+                    <div class="bg-slate-900 text-white p-8 rounded-3xl shadow-lg">
+                        <h3 class="text-xl font-bold mb-3 flex items-center"><i data-lucide="Mail" class="mr-3"></i> Support</h3>
+                        <p class="text-slate-300 mb-4">Dedicated support for research partners.</p>
+                        <a href="mailto:support@admi.org" class="font-bold underline decoration-indigo-400 underline-offset-4">support@admi-initiative.org</a>
+                    </div>
+                    <div class="bg-white p-8 rounded-3xl shadow-lg border border-slate-100">
+                         <h3 class="text-xl font-bold mb-3 text-slate-800 flex items-center"><i data-lucide="Shield" class="mr-3 text-indigo-600"></i> Privacy</h3>
+                         <p class="text-slate-600 mb-4 text-sm">Your data security is paramount.</p>
+                         <button onclick="switchTab('terms-section')" class="text-indigo-700 font-bold hover:underline">View Terms of Use</button>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+    </main>
+
+    <!-- Widget Selector Modal -->
+    <div id="widget-selector-modal" class="fixed inset-0 z-50 hidden flex items-center justify-center modal-backdrop transition-opacity duration-300 px-4">
+        <div class="bg-white rounded-2xl shadow-2xl w-full max-w-lg max-h-[80vh] overflow-hidden flex flex-col transform transition-transform duration-300 scale-100">
+            <div class="bg-indigo-700 text-white p-5 flex justify-between items-center">
+                <h3 class="text-xl font-bold font-heading">Add Widgets</h3>
+                <button onclick="toggleWidgetSelector(false)" class="bg-indigo-800 p-1.5 rounded-full hover:bg-indigo-600 transition-colors"><i data-lucide="X" class="w-5 h-5"></i></button>
+            </div>
+            <div class="p-6 overflow-y-auto bg-slate-50 flex-grow">
+                <div id="widget-selector-body" class="space-y-3">Loading...</div>
+            </div>
+            <div class="p-4 bg-white border-t border-slate-200 text-right">
+                <button onclick="toggleWidgetSelector(false)" class="text-slate-500 hover:text-slate-800 font-bold text-sm">Cancel</button>
+            </div>
+        </div>
+    </div>
+    
+    <footer class="bg-slate-900 mt-auto py-8">
+        <div class="max-w-7xl mx-auto px-4 text-center">
+            <p class="text-slate-400 text-sm font-medium">&copy; 2025 African Development Models Initiative. A project of the Patson Malisa Foundation.</p>
+        </div>
+    </footer>
+
+</body>
+</html>
